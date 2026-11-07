@@ -1,13 +1,9 @@
 /**
  * policy.spec.ts — unit tests for the global enable/disable policy.
  *
- * Tests:
- *   - filterTools: removes disabled tools, preserves the rest
- *   - filterTools: empty disabled set is a no-op (returns a copy)
- *   - disabledReason: canonical reason string
- *   - installPolicy: registers a system-prompt/assemble listener and a guard
- *   - guard denies disabled tools and allows the rest
- *   - assemble listener filters disabled tools from the final assembly
+ * Since 0.2.2 the model-visible layer is a per-agent `ctx.tools.restrict()`
+ * mask (the prompt waterfall no longer carries tool declarations), while the
+ * execution layer stays `ctx.tools.guard()`.
  *
  * @module dsh-tools-manager/tests/policy
  */
@@ -22,134 +18,167 @@ describe('filterTools', () => {
       { name: 'tool_b', description: 'b' },
       { name: 'tool_c', description: 'c' },
     ]
-    const disabled = new Set(['tool_b'])
-    const result = filterTools(tools, disabled)
-    expect(result.map(t => t.name)).toEqual(['tool_a', 'tool_c'])
+    expect(filterTools(tools, new Set(['tool_b'])).map(t => t.name)).toEqual(['tool_a', 'tool_c'])
   })
 
   it('returns a copy when the disabled set is empty', () => {
     const tools = [{ name: 'tool_a', description: 'a' }]
     const result = filterTools(tools, new Set())
     expect(result).toEqual(tools)
-    expect(result).not.toBe(tools) // a copy, not the same reference
+    expect(result).not.toBe(tools)
   })
 
   it('returns an empty array when all tools are disabled', () => {
     const tools = [{ name: 'tool_a' }, { name: 'tool_b' }]
-    const disabled = new Set(['tool_a', 'tool_b'])
-    expect(filterTools(tools, disabled)).toEqual([])
+    expect(filterTools(tools, new Set(['tool_a', 'tool_b']))).toEqual([])
   })
 })
 
 describe('disabledReason', () => {
   it('produces the canonical reason string', () => {
-    const reason = disabledReason('my_tool')
-    expect(reason).toBe(`${DISABLED_REASON_PREFIX} "my_tool"`)
+    expect(disabledReason('my_tool')).toBe(`${DISABLED_REASON_PREFIX} "my_tool"`)
   })
 
   it('JSON-encodes the tool name (handles special characters)', () => {
-    const reason = disabledReason('tool "quoted"')
-    expect(reason).toContain('"tool \\"quoted\\""')
+    expect(disabledReason('tool "quoted"')).toContain('"tool \\"quoted\\""')
   })
 })
 
 describe('installPolicy', () => {
-  /**
-   * Minimal mock ctx capturing `on()` and `tools.guard()` registrations so
-   * tests can drive the assembled listener and the guard callback directly.
-   */
-  function makeMockCtx(): {
-    ctx: unknown
-    fireAssemble: (assembly: { tools: Array<{ name: string }> }, nextResult?: { tools: Array<{ name: string }> }) => Promise<{ tools: Array<{ name: string }> }>
-    guard: (exec: { name: string }) => string | undefined
-  } {
-    let assembleListener: ((assembly: { tools: Array<{ name: string }> }, context: unknown, next: () => Promise<{ tools: Array<{ name: string }> }>) => Promise<{ tools: Array<{ name: string }> }>) | undefined
+  /** Harness that models the two seams the policy installs. */
+  function makeHarness(known: string[]) {
+    const lists = new Map<object, string[]>()
+    const restrictions: Array<{ agent: object; deny: string[]; lift: () => void }> = []
+    const listeners = new Map<string, (...args: never[]) => unknown>()
     let guardCb: ((exec: Readonly<{ name: string }>) => string | undefined) | undefined
-    return {
+    let guardDisposed = false
+
+    const agent = {
       ctx: {
-        on: (event: string, cb: typeof assembleListener) => {
-          if (event === 'system-prompt/assemble') assembleListener = cb
-          return () => { assembleListener = undefined }
-        },
         tools: {
-          guard: (g: typeof guardCb) => {
-            guardCb = g
-            return () => { guardCb = undefined }
-          },
+          restrict: vi.fn((filter: { deny?: string[] }) => {
+            const entry = { agent, deny: [...(filter.deny ?? [])], lift: vi.fn() }
+            restrictions.push(entry)
+            lists.set(agent, entry.deny)
+            return () => {
+              entry.lift()
+              const index = restrictions.indexOf(entry)
+              if (index >= 0) restrictions.splice(index, 1)
+              lists.delete(agent)
+            }
+          }),
         },
-        logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn() },
       },
-      fireAssemble: async (assembly, nextResult) => {
-        if (assembleListener === undefined) throw new Error('no assemble listener registered')
-        const next = () => Promise.resolve(nextResult ?? assembly)
-        return assembleListener(assembly, undefined, next)
+    }
+
+    const ctx = {
+      on: (event: string, cb: (...args: never[]) => unknown) => {
+        listeners.set(event, cb)
+        return () => listeners.delete(event)
       },
-      guard: (exec) => {
+      inject: (_names: string[], cb: (sub: unknown) => void) => {
+        cb({ agents: { list: () => [] } })
+      },
+      tools: {
+        schemas: () => known.map(name => ({ name })),
+        guard: (g: typeof guardCb) => {
+          guardCb = g
+          return () => {
+            guardDisposed = true
+            guardCb = undefined
+          }
+        },
+      },
+      logger: () => ({ warn: vi.fn(), info: vi.fn() }),
+    }
+
+    return {
+      ctx,
+      agent,
+      restrictions,
+      fireCreated: () => (listeners.get('agent/created') as (payload: { agent: object }) => void)({ agent }),
+      fireToolsChange: () => (listeners.get('tools/change') as () => void)(),
+      guard: (name: string) => {
         if (guardCb === undefined) throw new Error('no guard registered')
-        return guardCb(exec)
+        return guardCb({ name })
       },
+      guardDisposed: () => guardDisposed,
     }
   }
 
-  it('registers both an assemble listener and a guard', () => {
-    const { ctx } = makeMockCtx()
-    const dispose = installPolicy(ctx as never, () => new Set())
-    expect(dispose).toBeTypeOf('function')
-    dispose()
+  it('returns a handle with dispose and refresh', () => {
+    const h = makeHarness(['read'])
+    const policy = installPolicy(h.ctx as never, () => new Set())
+    expect(policy.dispose).toBeTypeOf('function')
+    expect(policy.refresh).toBeTypeOf('function')
+    policy.dispose()
   })
 
   it('guard denies disabled tools and allows the rest', () => {
-    const { ctx, guard } = makeMockCtx()
-    const disabled = () => new Set(['secret_tool'])
-    installPolicy(ctx as never, disabled)
-
-    expect(guard({ name: 'secret_tool' })).toContain('disabled by tools-manager')
-    expect(guard({ name: 'safe_tool' })).toBeUndefined()
+    const h = makeHarness(['read', 'web_search'])
+    installPolicy(h.ctx as never, () => new Set(['web_search']))
+    expect(h.guard('web_search')).toContain('disabled by tools-manager')
+    expect(h.guard('read')).toBeUndefined()
   })
 
-  it('guard returns undefined when the disabled set is empty', () => {
-    const { ctx, guard } = makeMockCtx()
-    installPolicy(ctx as never, () => new Set())
-    expect(guard({ name: 'any_tool' })).toBeUndefined()
+  it('installs a restriction mask on agent/created', () => {
+    const h = makeHarness(['read', 'web_search'])
+    installPolicy(h.ctx as never, () => new Set(['web_search']))
+    h.fireCreated()
+    expect(h.restrictions).toHaveLength(1)
+    expect(h.restrictions[0].deny).toEqual(['web_search'])
   })
 
-  it('assemble listener filters disabled tools from the final result', async () => {
-    const { ctx, fireAssemble } = makeMockCtx()
-    const disabled = () => new Set(['hidden_tool'])
-    installPolicy(ctx as never, disabled)
-
-    const assembly = { tools: [{ name: 'visible_tool' }, { name: 'hidden_tool' }] }
-    const result = await fireAssemble(assembly)
-    expect(result.tools.map(t => t.name)).toEqual(['visible_tool'])
+  it('never names the reserved run_code transport', () => {
+    const h = makeHarness(['read', 'run_code'])
+    installPolicy(h.ctx as never, () => new Set(['read', 'run_code']))
+    h.fireCreated()
+    expect(h.restrictions[0].deny).toEqual(['read'])
   })
 
-  it('assemble listener delegates unchanged when disabled set is empty', async () => {
-    const { ctx, fireAssemble } = makeMockCtx()
-    installPolicy(ctx as never, () => new Set())
-
-    const assembly = { tools: [{ name: 'tool_a' }, { name: 'tool_b' }] }
-    const result = await fireAssemble(assembly, { tools: [{ name: 'tool_a' }, { name: 'tool_b' }, { name: 'tool_c' }] })
-    // No filtering; downstream result passes through.
-    expect(result.tools.map(t => t.name)).toEqual(['tool_a', 'tool_b', 'tool_c'])
+  it('ignores names that are not registered globally', () => {
+    const h = makeHarness(['read'])
+    installPolicy(h.ctx as never, () => new Set(['read', 'ghost_tool']))
+    h.fireCreated()
+    expect(h.restrictions[0].deny).toEqual(['read'])
   })
 
-  it('assemble listener filters from the downstream result, not the input', async () => {
-    const { ctx, fireAssemble } = makeMockCtx()
-    const disabled = () => new Set(['hidden'])
-    installPolicy(ctx as never, disabled)
+  it('refresh re-installs the mask when the set changes and is a no-op otherwise', () => {
+    const h = makeHarness(['read', 'web_search'])
+    let disabled = new Set(['read'])
+    const policy = installPolicy(h.ctx as never, () => disabled)
+    h.fireCreated()
+    expect(h.restrictions).toHaveLength(1)
 
-    // Downstream listener ADDED a tool named 'hidden' — we must filter it
-    // from the final result even though it wasn't in the input assembly.
-    const assembly = { tools: [{ name: 'visible' }] }
-    const result = await fireAssemble(assembly, { tools: [{ name: 'visible' }, { name: 'hidden' }] })
-    expect(result.tools.map(t => t.name)).toEqual(['visible'])
+    policy.refresh()
+    expect(h.restrictions).toHaveLength(1)
+
+    disabled = new Set(['read', 'web_search'])
+    policy.refresh()
+    expect(h.restrictions).toHaveLength(1)
+    expect(h.restrictions[0].deny).toEqual(['read', 'web_search'])
   })
 
-  it('disposer removes both layers', () => {
-    const { ctx, guard } = makeMockCtx()
-    const dispose = installPolicy(ctx as never, () => new Set(['x']))
-    dispose()
-    // Guard should no longer deny after disposal (guardCb was cleared).
-    expect(() => guard({ name: 'x' })).toThrow('no guard registered')
+  it('tools/change converges the mask without a remount', () => {
+    const h = makeHarness(['read', 'web_search'])
+    let disabled = new Set(['read'])
+    installPolicy(h.ctx as never, () => disabled)
+    h.fireCreated()
+
+    disabled = new Set()
+    h.fireToolsChange()
+    expect(h.restrictions).toHaveLength(0)
+  })
+
+  it('dispose lifts restrictions and removes the guard', () => {
+    const h = makeHarness(['read'])
+    const policy = installPolicy(h.ctx as never, () => new Set(['read']))
+    h.fireCreated()
+    expect(h.restrictions).toHaveLength(1)
+
+    policy.dispose()
+    expect(h.restrictions).toHaveLength(0)
+    expect(h.guardDisposed()).toBe(true)
+    expect(() => h.guard('read')).toThrow('no guard registered')
   })
 })

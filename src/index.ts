@@ -5,8 +5,9 @@
  *   - `ToolRegistry` attributes each registered tool to its source plugin by
  *     snapshot-diffing `ctx.tools.schemas()` on every `tools/change`.
  *   - `installPolicy` installs the two-layer enable/disable gate:
- *     `system-prompt/assemble` hides disabled tools from the model, and
- *     `ctx.tools.guard()` denies their execution. Both read the same
+ *     `agent.ctx.tools.restrict()` hides disabled tools from that agent's
+ *     step admission (0.2.2: the prompt waterfall no longer carries tools),
+ *     and `ctx.tools.guard()` denies their execution. Both read the same
  *     `disabled` set so the two layers can never drift.
  *   - `registerHttpGateway` exposes `/tools-manager/api/list|set` for the
  *     browser row-config card on the Plugins page.
@@ -50,13 +51,13 @@ export function apply(ctx: Context, config: EntryConfig = {} as EntryConfig): vo
   const disabledSet = (): ReadonlySet<string> => new Set(bridge.source().disabled)
 
   const registry = new ToolRegistry(ctx)
-  const disposePolicy = installPolicy(ctx, disabledSet)
+  const policy = installPolicy(ctx, disabledSet)
   registerHttpGateway(ctx, registry, bridge)
 
   ctx.logger('tools-manager').info('registry + policy + gateway installed')
 
   ctx.effect(() => () => {
-    disposePolicy()
+    policy.dispose()
     registry.dispose()
   }, 'tools-manager: cleanup')
 }
