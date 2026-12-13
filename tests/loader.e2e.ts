@@ -7,7 +7,7 @@
  *   - The `/tools-manager/api/list` route returns a valid tree envelope.
  *   - The `/tools-manager/api/set` route toggles a tool and returns the
  *     refreshed tree.
- *   - The `system-prompt/assemble` listener filters disabled tools.
+ *   - The `agent.ctx.tools.restrict({ deny })` mask hides disabled tools.
  *   - The `ctx.tools.guard()` denies disabled tools.
  *
  * This test requires the dsh source tree (resolved through the vitest config
@@ -39,7 +39,8 @@ describe.skipIf(SKIP)('loader e2e: real composition', () => {
   //      dummy tool attributed to the test plugin.
   //   4. Fetch('/tools-manager/api/set', { toolName, disabled: true }) and
   //      assert the tree refreshes.
-  //   5. Assert ctx.tools.schemas() no longer contains the disabled tool.
+  //   5. Assert ctx.tools.getAll() no longer offers the disabled tool to that
+  //      agent (the per-agent restrict mask is applied).
   //   6. Assert ctx.tools.execute() for the disabled tool throws / returns
   //      the guard reason.
   //

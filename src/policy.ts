@@ -1,5 +1,5 @@
 /**
- * policy.ts — global tool enable/disable (DSH 0.2.2-rc.1).
+ * policy.ts — global tool enable/disable (DSH 0.2.3).
  *
  * Since rc.2 the prompt waterfall no longer carries tool declarations: its
  * `PromptPresentation` has no `tools`, and a returned `tools` array is ignored.
@@ -68,8 +68,9 @@ export function disabledReason(toolName: string): string {
 /**
  * Pure helper: filter a tool schema list by a disabled-name set.
  *
- * Kept for callers that still transform a plain schema list (tests, HTTP view);
- * it is no longer wired into `system-prompt/assemble`.
+ * Kept for callers that transform a plain tool list (tests, HTTP view); the
+ * live policy applies a per-agent `restrict({ deny })` mask instead of
+ * rewriting a prompt section.
  * @param tools - the input tool schemas.
  * @param disabled - the disabled-name set.
  * @returns the input list with disabled tools removed.
@@ -98,10 +99,18 @@ export function installPolicy(ctx: Context, disabled: DisabledSource): PolicyHan
   const cleanups: Array<() => void> = []
   let closed = false
 
-  /** Global names a scoped restriction may legitimately name. */
+  /**
+   * Global names a scoped restriction may legitimately name.
+   *
+   * `getAll()` is the deployment-global view (same view the removed
+   * `schemas()` returned); agent/preset-scoped registrations are not part of
+   * it. `deny` accepts any name, so an unknown name is harmless — the filter
+   * below merely keeps the mask limited to tools this view can see.
+   * @returns the names the unscoped registry view offers.
+   */
   const knownNames = (): ReadonlySet<string> => {
     try {
-      return new Set(ctx.tools.schemas().map(schema => schema.name))
+      return new Set(ctx.tools.getAll().map(definition => definition.name))
     } catch {
       return new Set()
     }

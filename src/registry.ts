@@ -3,11 +3,21 @@
  *
  * ## Attribution challenge
  *
- * dsh-tools' `ctx.tools.schemas()` returns only `{ name, description,
- * parameters }` — there is **no source-plugin field**. The `ToolRuntime`
- * internally tracks which scope (fiber) registered each tool via
- * `ScopedLayers`, but that mapping is private and scope keys are opaque
- * objects, not plugin names.
+ * dsh-tools' `ctx.tools.getAll()` returns `ToolDefinition[]` — there is **no
+ * source-plugin field**. The `ToolRuntime` internally tracks which scope
+ * (fiber) registered each tool via `ScopedLayers`, but that mapping is
+ * private and scope keys are opaque objects, not plugin names.
+ *
+ * ## Registry view (0.2.3)
+ *
+ * `getAll(scope?)` reads the **root registry the viewing scope selects**:
+ * a native root lists that scope's registrations, a PTC root only its
+ * `run_code` program entry. This plugin calls it unscoped, which is the
+ * deployment-global view — the same view the removed `schemas()` returned
+ * (global-layer registrations only). Agent/preset-scoped registrations and
+ * PTC program bindings are **not** enumerable through `ctx.tools`; that
+ * degradation is accepted by design (no per-agent aggregation), so the tree
+ * can be incomplete or empty in some presets. See {@link readTools}.
  *
  * ## Approach (zero source-code modification)
  *
@@ -19,7 +29,7 @@
  *    registered during that window.
  *
  * 2. **`tools/change` diff** — on every registry mutation, the registry
- *    diffs `ctx.tools.schemas()` against its last snapshot; new tools are
+ *    diffs `ctx.tools.getAll()` against its last snapshot; new tools are
  *    attributed to the current pending-stack top (or {@link UNKNOWN_GROUP}
  *    when no plugin is pending).
  *
@@ -44,11 +54,15 @@
  *   returns (e.g. in a `setTimeout` or async callback) may have already left
  *   the pending stack — those tools fall to {@link UNKNOWN_GROUP}.
  * - **Concurrent loads**: the most recently created pending fiber wins.
+ * - **Non-global scopes**: only the unscoped (deployment-global) root view is
+ *   readable here. Tools an agent preset registers in its own scope, and any
+ *   PTC-root binding other than `run_code`, never appear in this tree.
  *
  * @module dsh-tools-manager/registry
  */
 
 import type { Context, Fiber } from '@deepseek-ai/cordis'
+import { projectToolSchema, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 
 /** Group name for tools registered before this plugin loaded. */
 export const BASELINE_GROUP = '(baseline)'
@@ -56,7 +70,7 @@ export const BASELINE_GROUP = '(baseline)'
 /** Group name for tools whose source plugin could not be determined. */
 export const UNKNOWN_GROUP = '(unknown)'
 
-/** A tool's name, description, and parameter schema — the projection from `ctx.tools.schemas()`. */
+/** A tool's name, description, and parameter schema — the projection from `ctx.tools.getAll()`. */
 export interface ToolEntry {
   readonly name: string
   readonly description: string
@@ -67,13 +81,6 @@ export interface ToolEntry {
 export interface PluginGroup {
   readonly name: string
   readonly tools: ToolEntry[]
-}
-
-/** A minimal schema entry returned by `ctx.tools.schemas()`. */
-interface ToolSchemaEntry {
-  readonly name: string
-  readonly description: string
-  readonly parameters: unknown
 }
 
 /** A minimal fiber shape — the cordis const enum for state is erased at compile time. */
@@ -116,10 +123,12 @@ export class ToolRegistry {
   private readonly byPlugin = new Map<string, ToolEntry[]>()
   /** toolName → pluginName (reverse index for fast removal). */
   private readonly toolToPlugin = new Map<string, string>()
-  /** Last schemas() snapshot (name → entry), used for removal detection. */
+  /** Last `getAll()` snapshot (name → entry), used for removal detection. */
   private lastSnapshot = new Map<string, ToolEntry>()
   /** Stack of plugin names whose fibres are still loading (not yet ACTIVE/FAILED/DISPOSED). */
   private pendingPlugins: string[] = []
+  /** Whether the "registry not enumerable" warning was already logged (once per instance). */
+  private loggedUnavailable = false
 
   constructor(ctx: Context) {
     this.ctx = ctx
@@ -142,15 +151,15 @@ export class ToolRegistry {
   }
 
   /**
-   * Take the initial schemas() snapshot and attribute every visible tool to
+   * Take the initial `getAll()` snapshot and attribute every visible tool to
    * {@link BASELINE_GROUP}. Also enumerate loaded plugins via ctx.registry
    * so their names appear as empty groups in the tree (informational).
    */
   private snapshotBaseline(): void {
-    const schemas = this.readSchemas()
+    const tools = this.readTools()
     const map = new Map<string, ToolEntry>()
     const entries: ToolEntry[] = []
-    for (const s of schemas) {
+    for (const s of tools) {
       const entry: ToolEntry = { name: s.name, description: s.description, parameters: s.parameters }
       map.set(s.name, entry)
       entries.push(entry)
@@ -241,7 +250,7 @@ export class ToolRegistry {
   }
 
   /**
-   * Diff the current `ctx.tools.schemas()` against the last snapshot and
+   * Diff the current `ctx.tools.getAll()` against the last snapshot and
    * update the attribution map.
    *
    * New tools → attributed via pending attribution (from register wrapper)
@@ -250,9 +259,9 @@ export class ToolRegistry {
    * Existing tools → description / parameters refreshed in place.
    */
   private reconcile(): void {
-    const schemas = this.readSchemas()
+    const tools = this.readTools()
     const current = new Map<string, ToolEntry>()
-    for (const s of schemas) {
+    for (const s of tools) {
       current.set(s.name, { name: s.name, description: s.description, parameters: s.parameters })
     }
 
@@ -330,10 +339,33 @@ export class ToolRegistry {
     // no tools yet (from enumerateLoadedPlugins / internal/plugin).
   }
 
-  /** Read `ctx.tools.schemas()` and narrow to the fields we use. */
-  private readSchemas(): ToolSchemaEntry[] {
-    const schemas = this.ctx.tools.schemas() as ToolSchemaEntry[]
-    return Array.isArray(schemas) ? schemas : []
+  /**
+   * Read the selected root registry's definitions (`ctx.tools.getAll()`) and
+   * project them onto the fields the tree carries.
+   *
+   * The unscoped call reads the deployment-global view (the same view the
+   * removed `schemas()` returned). A composition without a root for that view
+   * throws `TOOL_REGISTRY_UNAVAILABLE`, and a PTC root only offers `run_code`;
+   * both cases degrade to an empty/partial tree instead of failing the plugin.
+   * @returns the projected tool entries; empty when no root is readable.
+   */
+  private readTools(): ToolEntry[] {
+    let definitions: readonly ToolDefinition[]
+    try {
+      definitions = this.ctx.tools.getAll()
+    } catch (error: unknown) {
+      if (!this.loggedUnavailable) {
+        this.loggedUnavailable = true
+        this.ctx.logger('tools-manager').warn('tools-manager: cannot enumerate the tool registry: %o', error)
+      }
+      return []
+    }
+    const entries: ToolEntry[] = []
+    for (const definition of definitions) {
+      const schema = projectToolSchema(definition, false)
+      entries.push({ name: schema.name, description: schema.description, parameters: schema.parameters })
+    }
+    return entries
   }
 
   /**

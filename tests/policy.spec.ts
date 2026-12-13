@@ -80,7 +80,7 @@ describe('installPolicy', () => {
         cb({ agents: { list: () => [] } })
       },
       tools: {
-        schemas: () => known.map(name => ({ name })),
+        getAll: () => known.map(name => ({ name })),
         guard: (g: typeof guardCb) => {
           guardCb = g
           return () => {

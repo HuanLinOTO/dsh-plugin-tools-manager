@@ -1,4 +1,4 @@
-/**
+﻿/**
  * registry.spec.ts — unit tests for the ToolRegistry attribution engine.
  *
  * Tests the snapshot-diff attribution algorithm without a real cordis context:
@@ -14,23 +14,34 @@ import { ToolRegistry, BASELINE_GROUP, UNKNOWN_GROUP } from '../src/registry.ts'
 
 /**
  * Minimal mock ctx: captures `on()` registrations so tests can fire events,
- * and returns a controllable `tools.schemas()`. Also provides `tools.register`
- * (wrapped by the registry) and `ctx.registry.values()` (for plugin enumeration).
+ * and returns a controllable `tools.getAll()`. Also provides `ctx.registry.values()`
+ * (for plugin enumeration).
  */
 interface MockCtx {
   on: (event: string, cb: (...args: unknown[]) => void) => () => void
   tools: {
-    schemas: () => unknown[]
-    register: (definition: unknown) => () => void
+    getAll: () => unknown[]
   }
   registry: { values: () => Iterable<{ name?: string; fibers: Array<{ name: string; state: number; uid: number | null }> }> }
-  logger: { info: (...args: unknown[]) => void; debug: (...args: unknown[]) => void; warn: (...args: unknown[]) => void }
+  logger: (...args: unknown[]) => { info: (...a: unknown[]) => void; debug: (...a: unknown[]) => void; warn: (...a: unknown[]) => void }
 }
 
-function makeMockCtx(initialSchemas: unknown[] = [], runtimes: { name?: string; fibers: Array<{ name: string; state: number; uid: number | null }> }[] = []): MockCtx & { fire: (event: string, ...args: unknown[]) => void } {
+/**
+ * One mock tool definition. `@deepseek-ai/dsh-tools`'s `projectToolSchema` only
+ * reads `name`/`description`/`parameters` (and `deferLoading`), so a plain
+ * object stands in for the real `ToolDefinition`.
+ */
+function tool(name: string, description: string, parameters: unknown = {}): {
+  name: string
+  description: string
+  parameters: unknown
+} {
+  return { name, description, parameters }
+}
+
+function makeMockCtx(initialTools: unknown[] = [], runtimes: { name?: string; fibers: Array<{ name: string; state: number; uid: number | null }> }[] = []): MockCtx & { fire: (event: string, ...args: unknown[]) => void } {
   const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
-  const schemas = [...initialSchemas]
-  const registeredTools: string[] = []
+  const tools = [...initialTools]
   return {
     on: (event: string, cb: (...args: unknown[]) => void) => {
       const list = listeners.get(event) ?? []
@@ -45,15 +56,10 @@ function makeMockCtx(initialSchemas: unknown[] = [], runtimes: { name?: string; 
       }
     },
     tools: {
-      schemas: () => [...schemas],
-      register: vi.fn((def: unknown) => {
-        const d = def as { name?: string }
-        if (d?.name) registeredTools.push(d.name)
-        return () => {}
-      }),
+      getAll: () => [...tools],
     },
     registry: { values: () => runtimes },
-    logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn() },
+    logger: () => ({ info: vi.fn(), debug: vi.fn(), warn: vi.fn() }),
     fire: (event: string, ...args: unknown[]) => {
       const list = listeners.get(event) ?? []
       for (const cb of list) cb(...args)
@@ -61,17 +67,17 @@ function makeMockCtx(initialSchemas: unknown[] = [], runtimes: { name?: string; 
   }
 }
 
-/** Swap the schemas() return value and fire `tools/change`. */
-function setSchemas(ctx: MockCtx & { fire: (event: string, ...args: unknown[]) => void }, schemas: unknown[]): void {
-  ctx.tools.schemas = () => [...schemas]
+/** Swap the getAll() return value and fire `tools/change`. */
+function setTools(ctx: MockCtx & { fire: (event: string, ...args: unknown[]) => void }, tools: unknown[]): void {
+  ctx.tools.getAll = () => [...tools]
   ctx.fire('tools/change')
 }
 
 describe('ToolRegistry baseline', () => {
   it('attributes pre-existing tools to the baseline group', () => {
     const ctx = makeMockCtx([
-      { name: 'run_python', description: 'python', parameters: {} },
-      { name: 'run_node', description: 'node', parameters: {} },
+      tool('run_python', 'python'),
+      tool('run_node', 'node'),
     ])
     const reg = new ToolRegistry(ctx as never)
 
@@ -96,9 +102,9 @@ describe('ToolRegistry attribution on tools/change', () => {
     // Simulate a plugin fiber being created (pushed onto pending stack).
     ctx.fire('internal/plugin', { name: 'my-plugin', state: 1, uid: 1 })
     // Tools registered during apply():
-    setSchemas(ctx, [
-      { name: 'tool_a', description: 'a', parameters: {} },
-      { name: 'tool_b', description: 'b', parameters: {} },
+    setTools(ctx, [
+      tool('tool_a', 'a'),
+      tool('tool_b', 'b'),
     ])
     // Plugin finishes loading → ACTIVE
     ctx.fire('internal/status', { name: 'my-plugin', state: 2, uid: 1 })
@@ -114,7 +120,7 @@ describe('ToolRegistry attribution on tools/change', () => {
     const reg = new ToolRegistry(ctx as never)
 
     // No internal/plugin fired — tools appear out of band.
-    setSchemas(ctx, [{ name: 'mystery_tool', description: 'm', parameters: {} }])
+    setTools(ctx, [tool('mystery_tool', 'm', {})])
 
     const tree = reg.getTree()
     const group = tree.find(g => g.name === UNKNOWN_GROUP)
@@ -124,19 +130,19 @@ describe('ToolRegistry attribution on tools/change', () => {
 
   it('removes tools from their group when unregistered', () => {
     const ctx = makeMockCtx([
-      { name: 'baseline_tool', description: 'b', parameters: {} },
+      tool('baseline_tool', 'b'),
     ])
     const reg = new ToolRegistry(ctx as never)
 
     ctx.fire('internal/plugin', { name: 'my-plugin', state: 1, uid: 1 })
-    setSchemas(ctx, [
-      { name: 'baseline_tool', description: 'b', parameters: {} },
-      { name: 'tool_a', description: 'a', parameters: {} },
+    setTools(ctx, [
+      tool('baseline_tool', 'b'),
+      tool('tool_a', 'a'),
     ])
     ctx.fire('internal/status', { name: 'my-plugin', state: 2, uid: 1 })
 
     // tool_a unregistered
-    setSchemas(ctx, [{ name: 'baseline_tool', description: 'b', parameters: {} }])
+    setTools(ctx, [tool('baseline_tool', 'b', {})])
 
     const tree = reg.getTree()
     const myGroup = tree.find(g => g.name === 'my-plugin')
@@ -149,18 +155,16 @@ describe('ToolRegistry attribution on tools/change', () => {
 
   it('refreshes description/parameters of an existing tool in place', () => {
     const ctx = makeMockCtx([
-      { name: 'tool_a', description: 'old desc', parameters: { old: true } },
+      tool('tool_a', 'old desc', { old: true }),
     ])
     const reg = new ToolRegistry(ctx as never)
 
-    setSchemas(ctx, [
-      { name: 'tool_a', description: 'new desc', parameters: { new: true } },
-    ])
+    setTools(ctx, [tool('tool_a', 'new desc', { new: true })])
 
     const tree = reg.getTree()
-    const tool = tree[0]!.tools[0]!
-    expect(tool.description).toBe('new desc')
-    expect(tool.parameters).toEqual({ new: true })
+    const entry = tree[0]!.tools[0]!
+    expect(entry.description).toBe('new desc')
+    expect(entry.parameters).toEqual({ new: true })
   })
 })
 
@@ -170,12 +174,12 @@ describe('ToolRegistry plugin disposal', () => {
     const reg = new ToolRegistry(ctx as never)
 
     ctx.fire('internal/plugin', { name: 'my-plugin', state: 1, uid: 1 })
-    setSchemas(ctx, [{ name: 'tool_a', description: 'a', parameters: {} }])
+    setTools(ctx, [tool('tool_a', 'a', {})])
     ctx.fire('internal/status', { name: 'my-plugin', state: 2, uid: 1 })
 
     // Plugin disposed: its tools auto-unregister via effect cleanup, then
     // internal/status fires DISPOSED.
-    setSchemas(ctx, [])
+    setTools(ctx, [])
     ctx.fire('internal/status', { name: 'my-plugin', state: 4, uid: null })
 
     const tree = reg.getTree()

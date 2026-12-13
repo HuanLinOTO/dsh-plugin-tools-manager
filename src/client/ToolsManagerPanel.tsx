@@ -73,6 +73,9 @@ const treeStyle: CSSProperties = {
 const errorStyle: CSSProperties = {
   margin: 0, fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-state-error-primary)',
 }
+const noteStyle: CSSProperties = {
+  margin: 0, fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)',
+}
 const emptyStyle: CSSProperties = {
   margin: '12px 0', fontSize: 14, color: 'var(--dsw-alias-label-tertiary)',
 }
@@ -145,7 +148,7 @@ export function ToolsManagerPanel(props: ToolsManagerPanelProps): ReactNode {
   // The row page draws the title/icon/crumb; `summary` is the one-liner it
   // shows when the row carries no description of its own.
   if (props.view === 'summary') {
-    return '按来源插件分组列出全部已注册工具，支持单个或按前缀批量启停；禁用的工具对模型不可见且执行被拒，跨会话持久化。'
+    return '按来源插件分组列出已注册工具，支持单个或按前缀批量启停；禁用的工具对模型不可见且执行被拒，跨会话持久化。仅枚举部署级（全局作用域）注册表，预设作用域与 PTC 绑定不列出。'
   }
   // `page` without a served form: the row is stopped (or the Host is not
   // serving its config), so the tree's writes cannot land — say so instead.
@@ -271,6 +274,9 @@ function ToolTreeCard(): ReactNode {
       <p style={introStyle}>
         按工具名前缀分组的可折叠树。点击节点展开/折叠，内部节点支持批量启停子工具。禁用的工具对模型不可见且执行被拒，跨会话持久化。
       </p>
+      <p style={noteStyle}>
+        仅列出部署级（全局作用域）工具注册表：agent/预设作用域注册的工具与 PTC 根注册表下的绑定无法枚举（PTC 根只暴露 run_code），因此某些预设下本树可能不完整。
+      </p>
       <p style={metaStyle}>
         共 {plugins.length} 个插件 · {totalTools} 个工具 · {disabledCount} 个已禁用
       </p>
@@ -280,7 +286,7 @@ function ToolTreeCard(): ReactNode {
       {loading
         ? <p style={introStyle}>加载中…</p>
         : totalTools === 0
-          ? <p style={emptyStyle}>当前没有已注册的工具。</p>
+          ? <p style={emptyStyle}>当前没有可枚举的工具（部署级工具注册表为空）。</p>
           : (
             <div style={treeStyle}>
               {tree.map(node => (
